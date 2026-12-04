@@ -70,13 +70,54 @@ jobs:
         with:
           gradle-version: 8.10.2
 
+      - name: Pasang mirror Maven (hindari 403 dari Maven Central)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/mirror.gradle <<'EOF'
+          settingsEvaluated { s ->
+            def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+            s.pluginManagement.repositories {
+              clear()
+              google()
+              maven { url mirror }
+              mavenCentral()
+              gradlePluginPortal()
+            }
+            s.dependencyResolutionManagement.repositories {
+              clear()
+              google()
+              maven { url mirror }
+              mavenCentral()
+            }
+          }
+          EOF
+          cat ~/.gradle/init.d/mirror.gradle
+
       - name: Build debug APK
         id: build
         continue-on-error: true
         working-directory: ${{ steps.find.outputs.dir }}
         run: |
-          set -o pipefail
-          gradle :app:assembleDebug --stacktrace --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          : > "$GITHUB_WORKSPACE/build.log"
+          for i in 1 2 3; do
+            echo "=== Percobaan build ke-$i ===" | tee -a "$GITHUB_WORKSPACE/build.log"
+            set +e
+            gradle :app:assembleDebug --stacktrace --no-daemon \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              -Dorg.gradle.internal.http.socketTimeout=60000 \
+              2>&1 | tee -a "$GITHUB_WORKSPACE/build.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            [ "$rc" -eq 0 ] && exit 0
+            # Ulangi hanya bila penyebabnya jaringan/unduhan dependency
+            if tail -n 200 "$GITHUB_WORKSPACE/build.log" | grep -qE "Could not (GET|resolve|download)|Received status code (403|429|5[0-9][0-9])|Read timed out|Connection reset"; then
+              echo "Gagal mengunduh dependency, mencoba lagi dalam 20 detik..." | tee -a "$GITHUB_WORKSPACE/build.log"
+              sleep 20
+            else
+              exit "$rc"
+            fi
+          done
+          exit 1
 
       - name: Kesimpulan error
         if: always()
