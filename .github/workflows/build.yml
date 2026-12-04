@@ -14,15 +14,31 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Ekstrak Zip proyek
+        run: |
+          zipf=$(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' | head -1)
+          if [ -n "$zipf" ]; then
+            echo "Mengekstrak $zipf ke _src"
+            rm -rf _src
+            mkdir -p _src
+            unzip -q "$zipf" -d _src
+          else
+            echo "Tidak ada Zip, memakai file proyek langsung dari repo"
+          fi
+
       - name: Cari folder proyek
         id: find
         run: |
-          f=$(find . -name settings.gradle.kts -not -path './.git/*' -not -path '*/node_modules/*' | head -1)
+          base=.
+          [ -d _src ] && base=_src
+          f=$(find "$base" -name settings.gradle.kts -not -path '*/.git/*' | head -1)
           if [ -z "$f" ]; then
-            echo "settings.gradle.kts tidak ditemukan di repo" >&2
+            echo "settings.gradle.kts tidak ditemukan" >&2
+            ls -R . | head -50
             exit 1
           fi
           echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+          echo "Folder proyek: $(dirname "$f")"
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
