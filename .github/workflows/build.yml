@@ -2,55 +2,177 @@ name: Build AetherLoader
 
 on:
   push:
-    paths:
-      - "AetherLoader.zip"
+  pull_request:
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Unzip project
+      - name: Cari folder proyek
+        id: find
         run: |
-          mkdir -p _src
-          unzip -q AetherLoader.zip -d _src
-          # Cari folder yang berisi settings.gradle.kts (apa pun nama folder di dalam zip)
-          PROJECT_DIR=$(dirname "$(find _src -name settings.gradle.kts -not -path '*/node_modules/*' | head -n 1)")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project ditemukan di: $PROJECT_DIR"
+          f=$(find . -name settings.gradle.kts -not -path './.git/*' -not -path '*/node_modules/*' | head -1)
+          if [ -z "$f" ]; then
+            echo "settings.gradle.kts tidak ditemukan di repo" >&2
+            exit 1
+          fi
+          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
 
-      - name: Set up JDK 17
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      - name: Install Android SDK, NDK, CMake
-        run: |
-          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "platforms;android-35" "build-tools;35.0.0" \
-                  "ndk;27.0.12077973" "cmake;3.22.1"
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      # gradle-wrapper.jar tidak ada di zip, jadi pakai Gradle langsung (versi sama dengan wrapper)
-      - name: Set up Gradle
+      - name: Install NDK, CMake, platform
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" \
+                     "ndk;27.0.12077973" "cmake;3.22.1"
+
+      - name: Setup Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.10.2
 
       - name: Build debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle :app:assembleDebug --stacktrace
+        id: build
+        continue-on-error: true
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug --stacktrace --no-daemon 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
-      - name: Upload APK
+      - name: Kesimpulan error
+        if: always()
+        shell: bash
+        run: |
+          LOG="$GITHUB_WORKSPACE/build.log"
+          OUT="$GITHUB_STEP_SUMMARY"
+          [ -f "$LOG" ] || { echo "build.log tidak ada" >> "$OUT"; exit 0; }
+
+          if [ "${{ steps.build.outcome }}" = "success" ]; then
+            echo "## ✅ Build berhasil" >> "$OUT"
+            exit 0
+          fi
+
+          {
+            echo "## ❌ Build gagal"
+            echo
+            echo "Error pertama biasanya penyebab utama; error sesudahnya sering hanya akibat berantai."
+            echo
+          } >> "$OUT"
+
+          # 1) Error kompilasi C++ (clang): file:baris:kolom: error: pesan
+          CPP=$(grep -E '^[^ ]+\.(cpp|cc|c|h|hpp):[0-9]+:[0-9]+: (fatal )?error:' "$LOG" | awk '!s[$0]++' | head -15 || true)
+          # 2) Error kompilasi Kotlin: e: file:///path/File.kt:12:3 pesan
+          KT=$(grep -E '^e: ' "$LOG" | awk '!s[$0]++' | head -15 || true)
+          # 3) Perintah ninja yang gagal
+          NINJA=$(grep -E '^FAILED: ' "$LOG" | head -5 || true)
+          # 4) Blok "What went wrong" dari Gradle
+          WENT=$(sed -n '/\* What went wrong:/,/\* Try:/p' "$LOG" | sed '1d;$d' | head -25 || true)
+          # 5) Error linker
+          LD=$(grep -E 'ld(\.lld)?: error:|undefined symbol|undefined reference' "$LOG" | awk '!s[$0]++' | head -10 || true)
+
+          if [ -n "$CPP" ]; then
+            {
+              echo "### Error kode C++ (native)"
+              echo '```'
+              echo "$CPP"
+              echo '```'
+              echo
+            } >> "$OUT"
+            # Anotasi: muncul di tab Annotations dan di file terkait
+            echo "$CPP" | while IFS= read -r line; do
+              file=$(echo "$line" | cut -d: -f1)
+              ln=$(echo "$line" | cut -d: -f2)
+              col=$(echo "$line" | cut -d: -f3)
+              msg=$(echo "$line" | cut -d: -f4- | sed 's/^ *//')
+              rel=$(echo "$file" | sed "s#^$GITHUB_WORKSPACE/##")
+              echo "::error file=${rel},line=${ln},col=${col}::${msg}"
+            done
+          fi
+
+          if [ -n "$KT" ]; then
+            {
+              echo "### Error kode Kotlin"
+              echo '```'
+              echo "$KT"
+              echo '```'
+              echo
+            } >> "$OUT"
+            echo "$KT" | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+          fi
+
+          if [ -n "$LD" ]; then
+            {
+              echo "### Error linker"
+              echo '```'
+              echo "$LD"
+              echo '```'
+              echo
+            } >> "$OUT"
+          fi
+
+          if [ -n "$NINJA" ]; then
+            {
+              echo "### Langkah ninja yang gagal"
+              echo '```'
+              echo "$NINJA"
+              echo '```'
+              echo
+            } >> "$OUT"
+          fi
+
+          if [ -n "$WENT" ]; then
+            {
+              echo "### Penyebab menurut Gradle"
+              echo '```'
+              echo "$WENT"
+              echo '```'
+              echo
+            } >> "$OUT"
+          fi
+
+          if [ -z "$CPP$KT$LD$WENT" ]; then
+            {
+              echo "Tidak ada pola error yang dikenali. 30 baris terakhir log:"
+              echo '```'
+              tail -n 30 "$LOG"
+              echo '```'
+            } >> "$OUT"
+          fi
+
+          echo "Ringkasan lengkap ada di tab Summary pada halaman run ini. Log penuh: artifact build-log." >> "$OUT"
+
+      - name: Upload log
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: AetherLoader-debug
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+
+      - name: Upload APK
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AetherLoader-debug-apk
+          path: ${{ steps.find.outputs.dir }}/app/build/outputs/apk/debug/*.apk
+
+      - name: Gagalkan job jika build gagal
+        if: steps.build.outcome == 'failure'
+        run: |
+          echo "Build gagal. Lihat tab Summary untuk kesimpulan error."
+          exit 1
